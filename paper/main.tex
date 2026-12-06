@@ -1,0 +1,274 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx,booktabs,amsmath,cite,placeins}
+
+\begin{document}
+
+\title{Onboard Cloud Filtering with Quantized Neural Networks under Downlink, Power, and Radiation Constraints: A Benchmark on Sentinel-2}
+
+\author{\IEEEauthorblockN{Harshini Gaykamble}
+\IEEEauthorblockA{
+gharshini762@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+Earth-observation satellites often capture more 
+\mbox{imagery} than their radio downlinks can send to Earth, and many of those images are covered by clouds. Filtering cloudy tiles onboard can save bandwidth, but the consequences of errors are not equal: sending an extra cloudy tile wastes a little bandwidth, while deleting a clear tile destroys useful data permanently. In this study, I benchmarked ResNet-18 in FP32, FP16, and INT8 on 5,510 Sentinel-2 Level-1C RGB patches from CloudSEN12+ under downlink, energy, thermal, and simulated radiation constraints. Across three different training seeds, FP16 matches FP32 exactly (92.4\% accuracy) and static CPU INT8 stays nearly the same (92.1\%, all McNemar $p > 0.05$). On the GPU, FP16 cuts model size in half, and pairing FP16 with batching ($b = 32$) lowers energy per patch by 11.7$\times$ compared to single-tile FP32. On the CPU, INT8 shrinks model size nearly 4$\times$ and speeds up inference 2.4$\times$--3.1$\times$.
+However, lossless JPEG~2000 compression alone already shrinks test data to 49.7\% of its raw size without deleting anything, so adding the RGB cloud filter only brings it down to 43.2\% (6.5 percentage points). At that same cutoff point, false deletions also go from 0.7\% on validation to 1.8\% on the test set. Across 1,500 software bit-flip tests, FP32 proved highly sensitive to bit errors. Changing just one bit in the top exponent position \mbox{(bit~30)} caused accuracy to fall below 85\% in 23 of 30 runs and silently deleted up to 92.3\% of non-cloudy tiles, without any \texttt{NaN} errors. On the other hand, simulated INT8 never dropped below 85\% in any test, even with 10,000 simultaneous bit flips. All hardware measurements were taken on a consumer laptop proxy rather than flight hardware.
+\end{abstract}
+
+\begin{IEEEkeywords}
+onboard processing, cloud detection, quantization, Sentinel-2, fault injection.
+\end{IEEEkeywords}
+
+\section{Introduction}
+% GOAL: Explain the satellite downlink problem, why errors are asymmetric, and list your 3 RQs.
+% Rewrite these paragraphs in your own words after finishing Sections IV and V.
+
+Earth-observation satellites in low Earth orbit can take images much faster than they can send them down to ground stations. Ground-station passes last only a few minutes at a time, and a large share of captured tiles are usually covered with clouds. Downlinking cloudy images spends limited radio time and power on pixels that scientists usually discard on Earth.
+
+One of the ways to reduce this waste is to run a small neural network onboard the satellite to discard heavily cloudy tiles before downlink. In practice, three hardware limits make this harder than normal image classification. First, small satellites have tight memory, battery, and cooling budgets, so full-precision 32-bit floating point (FP32) models are often heavier than necessary. Second, mistakes are not equally costly: keeping a cloudy tile only uses a bit of extra bandwidth, whereas deleting a clear tile loses that observation of Earth forever. Third, cosmic radiation in space can randomly flip bits in onboard memory (Single Event Upsets), corrupting stored model weights.
+
+In this project, I ran a controlled benchmark of onboard cloud filtering using a single architecture (ResNet-18) across FP32, FP16, and INT8 precisions on Sentinel-2 imagery. Rather than proposing a new model, I tested how precision choices behave when accuracy, compression, power, heat, and bit flips are measured on the exact same pipeline. Specifically, I ask three research questions:
+\begin{itemize}
+    \item \textbf{RQ1 (Efficiency and Heat):} How much memory, latency, and energy do FP16 and INT8 save compared to FP32 without hurting accuracy, and do those speeds hold up during a 10-minute thermal run?
+    \item \textbf{RQ2 (Bandwidth vs.\ Deletion Risk):} Under a strict confidence threshold ($\tau$), how much real downlink volume does filtering save on top of lossless compression, and does a validation safety cap hold on unseen test tiles?
+    \item \textbf{RQ3 (Bit-Flip Resilience):} When software bit flips hit model weights, does INT8 fail more safely than FP32 under an onboard discard rule?
+\end{itemize}
+
+\section{Related Work}
+
+\textbf{Onboard Cloud Screening:} Filtering cloudy images \mbox{directly} on satellite hardware could reduce wasted downlink bandwidth. Public benchmarks like CloudSEN12 and CloudSEN12+ provide expert-labeled Sentinel-2 cloud masks across global scenes~\cite{aybar2022, aybar2024}.
+
+\textbf{Compact Vision:} Deep residual networks introduced skip connections that make convolutional models easier to train without vanishing gradients~\cite{he2016}. Smaller variants like ResNet-18 remain a standard baseline for resource-constrained image filtering because they balance accuracy with low \mbox{memory} and compute overhead.
+
+\textbf{Spacecraft Compression:} Operational missions already compress images before downlink using lossless or near-lossless wavelet standards such as CCSDS 122.0~\cite{ccsds122}. Any onboard cloud filter should therefore be judged by what it saves on top of standard compression, not just against raw pixels.
+
+\textbf{Bit-Flip Faults in Neural Networks:} Prior work showed that flipping the top exponent bit of an FP32 weight can spike its value and ruin classification accuracy, while quantized models are much harder to break~\cite{hong2019}.
+
+\section{Problem Formulation}
+% GOAL: Define your discard rule and your 3 mission metrics clearly.
+
+For each tile $x$, the filter outputs a cloud probability value $p = P(\text{cloud} \mid x)$ through softmax. A tile is deleted onboard only if $p \ge \tau$, where $\tau \in (0, 1)$ is a fixed value chosen on the validation split. If an error breaks the math and produces an invalid output (\texttt{NaN} or \texttt{Inf}), the filter fails safe and \emph{keeps} the tile instead of deleting it.
+
+Let $N$ be the total number of test tiles, $N_{\text{keep}}$ the number of keep-worthy tiles ($y=0$), and $N_{\text{cloud}}$ the number of cloudy tiles ($y=1$). I evaluated the discard policy using three operational metrics:
+\begin{equation}
+\text{Bandwidth Saved} = \frac{\text{tiles discarded}}{N},
+\end{equation}
+\begin{equation}
+\text{False Deletion (FD)} = \frac{\text{keep-worthy tiles discarded}}{N_{\text{keep}}},
+\end{equation}
+\begin{equation}
+\text{Cloud Leakage} = \frac{\text{cloudy tiles kept}}{N_{\text{cloud}}}.
+\end{equation}
+Raising $\tau$ reduces the false-deletion rate, but increases cloud leakage and reduces bandwidth saved.
+
+\section{Methodology}
+% START WRITING/EDITING HERE FIRST (Step 1).
+
+\subsection{Dataset, Labels, and Leakage Controls}
+I used the CloudSEN12+ (v1.1.2) Level-1C dataset of Sentinel-2 patches (CC0 license)~\cite{aybar2022, aybar2024}, and chose Level-1C top-of-atmosphere reflectance because an onboard filter only sees uncorrected data before downlink. I kept only high quality, human labeled $509 \times 509$ patches and the official region-of-interest (\texttt{roi\_id}) split, and verified that zero \texttt{roi\_id} scenes overlap across splits (no data leakage). Table~\ref{tab:dataset} lists the 5,510 exported tiles: 4,000 training tiles (sampled from 8,490 to keep download time manageable), 535 validation tiles, and 975 test tiles.
+
+Before training any model, I first fixed a binary target rule: a tile is labeled as cloudy ($y=1$) if thick plus thin cloud cover is $\ge 70\%$, and keep-worthy ($y=0$) otherwise. Cloud shadows are counted as ground and are analyzed separately for error analysis. No class resampling or loss reweighting was used.
+
+To represent a low-cost RGB satellite camera, I \mbox{extracted} only Sentinel-2 bands B04, B03, and B02 (leaving the other 10 spectral bands unused). Each patch had a 3-pixel zero padding strip along the bottom and right edges ($512 \times 512$) so I cropped it back to $509 \times 509$ before resizing the whole patch to $224 \times 224$ with area interpolation (\texttt{int16}) so the visible tile still matches its full-patch cloud percentage. Because CloudSEN12+ scenes were captured between 2015 and 2020 (before ESA's 2022 $+1000$ radiometric offset), digital numbers were divided directly by $10{,}000$, clamped to $[0, 1]$, and standardized using per-channel mean and standard deviation calculated only on the training split. Training data augmentations were limited to random flips and $90^\circ$ rotations, with no color jitter.
+
+During early data checks, inspecting visual tile grids caught an indexing bug in \texttt{tacoreader}: after filtering the metadata table, original row IDs were passed instead of sequential 0-based positions, pairing some images with the wrong labels (cloud-cover mismatches up to 54\%). Switching to 0-based row positions and verifying every exported tile against its cropped pixel level cloud mask reduced the mean cloud fraction difference to 0.24\%--0.26\% (maximum 2.61\%) across all 5,510 tiles.
+
+\begin{table}[t]
+\centering
+\caption{CloudSEN12+ L1C Binary Subset Summary ($T = 70\%$ Cloud Cutoff)}
+\label{tab:dataset}
+\begin{tabular}{lccc}
+\toprule
+Split & Patches & Cloudy ($y=1$) & Keep ($y=0$) \\
+\midrule
+Train (stratified) & 4,000 & 829 (20.73\%) & 3,171 \\
+Validation (full)  & 535   & 117 (21.87\%) & 418 \\
+Test (full)        & 975   & 199 (20.41\%) & 776 \\
+\midrule
+Total              & 5,510 & 1,145 (20.78\%) & 4,365 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Model, Training, and Quantization}
+I fine-tuned ResNet-18~\cite{he2016} (11.18M parameters, 42.71~MiB in FP32) starting from ImageNet weights with the final layer replaced by a 2-class head, using a single backbone so all precision and fault comparisons share identical trained weights. I trained three random seeds (0, 1, and 2) with AdamW ($\text{lr} = 3 \times 10^{-4}$, weight decay $10^{-4}$, batch size 64) for up to 15 epochs, using early stopping on validation negative log-likelihood (patience 3).
+
+From the trained FP32 checkpoints, I produced two lower-precision models:
+\begin{itemize}
+    \item \textbf{GPU FP16:} Direct half-precision conversion (\texttt{model.half()}) evaluated on GPU (21.38~MiB).
+    \item \textbf{CPU INT8 (ONNX Runtime):} Exported to ONNX (opset 17) and statically quantized (W8A8: \texttt{QUInt8} activations, per-channel \texttt{QInt8} weights) using MinMax calibration on 256 training images (10.77~MiB). MinMax and Entropy produced byte-identical ONNX graphs, and MinMax beat Percentile on validation, so MinMax was selected with no layer exclusions or quantization-aware training.
+\end{itemize}
+
+All checkpoint files were recorded with SHA-256 hashes and verified automatically before running evaluations. Mid-project, an automated hash check caught a version mismatch on the Seed~0 checkpoint; all FP32, FP16, and INT8 accuracy, policy, compression, and fault-injection experiments were synchronized to the exact same verified weights.
+
+\subsection{Policy Selection, Calibration, and Compression}
+Using Seed 0 validation predictions, I swept $\tau \in \{0.5, 0.8, 0.9, 0.95, 0.99, 0.999\}$ to pick operating points meeting $\le 1\%$ and $\le 5\%$ validation false-deletion caps, then evaluated those frozen thresholds once on the test set. To check whether predicted probabilities were reliable, I calculated 10-bin Expected Calibration Error (ECE) and tested single-parameter temperature scaling ($T_{\text{cal}}$) fitted on validation NLL.
+
+To measure real downlink savings, I compressed all 975 test tiles ($224 \times 224$, 3-band \texttt{int16}, 293.53~MB raw) using OpenCV's lossless 16-bit JPEG 2000 encoder (\texttt{.jp2}, verified bit-exact on 50/50 random test tiles) and compared four scenarios: raw, compressed-only, filtered-only, and \mbox{filter + compress}.
+
+\subsection{Hardware Benchmarking and Bit-Flip Protocol}
+All hardware tests ran on an Acer Nitro laptop (NVIDIA RTX 5060 Laptop GPU, 8~GB VRAM; Intel Core i7-13620H CPU), plugged in under Balanced power mode, with \texttt{TF32=False} enforced for every evaluation and benchmark so FP32 measurements reflect strict 32-bit math.
+
+\textbf{Latency, Energy, and Heat:} GPU latency (FP32 vs.\ FP16, batch sizes 1, 8, 32) used same-session paired runs with 50 warm-up steps, 500 CUDA event iterations, 3 repeats, and 60-second cooldowns. CPU latency (ONNX FP32 vs.\ INT8, batch 1, 1/2/4 threads) ran 300 iterations across 3 repeats. Energy per patch was measured by polling live GPU power through \texttt{pynvml} at 10~Hz over 12-second windows (idle baseline 3.27~W). Steady thermal drift was tested with continuous 10-minute \texttt{batch = 32} runs for FP32 and FP16 separated by a cooling period of 180~seconds.
+
+\textbf{Bit-Flip Fault Injection:} I injected software bit flips into all 21 \texttt{Conv2d} and \texttt{Linear} weight tensors (11,167,936 weights: 357.4M bits in FP32 vs.\ 89.3M bits in INT8, an exact $4.00\times$ ratio), leaving BatchNorm buffers and biases untouched. To test bit flips fast on GPU, I compared native FP32 against a GPU simulated per-channel, symmetric, weight-only INT8 model (\texttt{sim\_int8}, kept strictly separate from CPU ONNX W8A8 INT8). Each setting ran 30 independent Monte Carlo trials (1,500 trials total) across equal bit-error rates ($\text{BER} \in [10^{-8}, 10^{-4}]$), equal total flip counts ($K \in \{1, 10, 30, 100, 1000, 10000\}$), and targeted bit-position sweeps ($K \in \{1, 10, 100\}$). Because faulted FP32 scores are heavily bimodal, I recorded medians, interquartile ranges (IQR), and collapse counts (accuracy $< 85\%$) alongside means and 95\% confidence intervals.
+
+\textbf{Statistics:} Test uncertainty uses 1,000-replicate \texttt{roi\_id}-cluster bootstrap 95\% confidence intervals (resampling whole scenes together), and paired precision comparisons use exact two-sided McNemar tests.
+
+\section{Results}
+% FILL IN 2-3 PLAIN SENTENCES PER TABLE/FIGURE EXPLAINING WHAT THE NUMBERS SHOW.
+
+\subsection{RQ1: Accuracy, Speed, Energy, and Thermal Stability}
+Table~\ref{tab:acc} shows 3-seed test accuracy across precisions at $\tau = 0.5$. FP16 matched FP32 on 100\% of test tiles across all three seeds. Static CPU INT8 averaged 92.14\% accuracy versus 92.41\% for FP32 (a $-0.27$ percentage-point gap), with unchanged F1, AUROC, and ECE. Exact two sided McNemar tests confirmed no statistically significant paired difference between FP32 and INT8 on any seed ($p = 0.5078, 0.0768, 0.6636$), or between FP32 and \texttt{sim\_int8} ($p = 1.0000$).
+
+\begin{table}[t]
+\centering
+\caption{3-Seed Test Performance ($N = 975$, $\tau = 0.5$, Mean $\pm$ Sample Std)}
+\label{tab:acc}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Precision & Acc.\ (\%) & F1 & AUROC & ECE \\
+\midrule
+FP32 (GPU)      & $92.41 \pm 0.67$ & $0.811 \pm 0.018$ & $0.964 \pm 0.005$ & $0.024 \pm 0.005$ \\
+FP16 (GPU)      & $92.41 \pm 0.67$ & $0.811 \pm 0.018$ & $0.964 \pm 0.005$ & $0.024 \pm 0.005$ \\
+INT8 (CPU ORT)  & $92.14 \pm 0.16$ & $0.812 \pm 0.007$ & $0.964 \pm 0.005$ & $0.024 \pm 0.006$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:systems} summarizes model size, latency, peak VRAM, and GPU energy on Seed 0. On the RTX 5060, FP16 halved model size ($42.71 \rightarrow 21.38$~MiB), cut peak VRAM by 42.3\%--62.7\%, ran $1.59\times$--$2.75\times$ faster, and lowered total energy per patch by 50.8\%--64.9\%. Combining FP16 with batching (\texttt{FP32 b=1} $\rightarrow$ \texttt{FP16 b=32}) cut total energy per patch by $11.7\times$ ($222.29 \rightarrow 18.96$~mJ/patch). On the i7-13620H CPU, ONNX INT8 shrank model size $3.96\times$ ($42.63 \rightarrow 10.77$~MiB) and sped up single-tile inference by $2.40\times$--$3.05\times$.
+
+\begin{table*}[t]
+\centering
+\caption{Efficiency Benchmarks on Seed 0 (GPU: RTX 5060 Paired \texttt{TF32=False}; CPU: i7-13620H ONNX Runtime, 3 Repeats)}
+\label{tab:systems}
+\begin{tabular}{llccccc}
+\toprule
+Device \& Precision & Setting & Size (MiB) & Latency (ms) & Speedup & Peak VRAM (MiB) & Total Energy (mJ/patch) \\
+\midrule
+GPU FP32 & $b=1$  & 42.71 & $4.15 \pm 0.10$  & $1.00\times$ & 98.87  & $222.29 \pm 5.64$ \\
+GPU FP16 & $b=1$  & 21.38 & $2.61 \pm 0.06$  & $1.59\times$ & 36.86  & $105.22 \pm 7.65$ \\
+GPU FP32 & $b=8$  & 42.71 & $8.68 \pm 0.06$  & $1.00\times$ & 106.91 & $61.02 \pm 0.95$ \\
+GPU FP16 & $b=8$  & 21.38 & $3.16 \pm 0.03$  & $2.75\times$ & 61.66  & $21.44 \pm 0.24$ \\
+GPU FP32 & $b=32$ & 42.71 & $20.49 \pm 0.03$ & $1.00\times$ & 266.19 & $38.53 \pm 0.14$ \\
+GPU FP16 & $b=32$ & 21.38 & $10.19 \pm 0.09$ & $2.01\times$ & 151.55 & $18.96 \pm 0.09$ \\
+\midrule
+CPU FP32 (ORT) & $b=1$, 1T / 4T & 42.63 & $26.57$ / $8.31$ & $1.00\times$ & -- & -- \\
+CPU INT8 (ORT) & $b=1$, 1T / 4T & 10.77 & $8.71$ / $3.46$  & $3.05\times$ / $2.40\times$ & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+During the 10-minute continuous \texttt{batch=32} thermal test (Fig.~\ref{fig:thermal}), both precisions hit $87^\circ\text{C}$ and entered hardware thermal slowdown within 80~s, stabilizing by minute 4--5. First-minute to last-minute latency drifted $+14.57\%$ for FP32 ($1{,}481.6 \rightarrow 1{,}301.4$ patches/s) and $+20.91\%$ for FP16 ($3{,}031.9 \rightarrow 2{,}516.4$ patches/s). Against a Sentinel-2 swath rate of $1{,}943\text{ km}^2/\text{s}$ ($\approx 75$ patches/s for resized $509\times 509$ tiles, or $\approx 387$ patches/s for native $224\times 224$ tiles), even throttled FP16 stays $6.5\times$ ahead of the $387$ patches/s imaging rate (forward pass only).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{day30_thermal_drift.png}
+\caption{10-minute sustained \texttt{batch=32} thermal stress test on the RTX 5060. Both FP32 and FP16 plateau at $87^\circ\text{C}$, with throttled FP16 maintaining a $1.93\times$ throughput advantage over throttled FP32.}
+\label{fig:thermal}
+\end{figure}
+
+\subsection{RQ2: Policy Trade-Off, Calibration, and Compression}
+On the 535-tile validation split, all three precisions selected $\tau = 0.8$ to satisfy the $\le 1\%$ false-deletion cap (3/418 = 0.72\% false deletions) and $\tau = 0.5$ for the $\le 5\%$ cap. Table~\ref{tab:policy} and Fig.~\ref{fig:policy} report the untouched test results. At $\tau = 0.8$, test false deletions rose to 1.80\% (14/776) for FP32/FP16 and 2.19\% for INT8 (a 3-tile difference, McNemar $p = 0.25$). Because the validation split also controlled early stopping, validation selected thresholds proved optimistic out-of-sample. On a positive note, 0 out of 464 test tiles with $<30\%$ cloud were falsely deleted at $\tau = 0.8$; all 14 false deletions came from borderline 41\%--68\% partial-cloud tiles.
+
+Calibration was strong out of the box (Seed 0 test ECE 0.0263 for FP32/FP16 and 0.0183 for INT8), showing static INT8 did not degrade calibration. Fitting validation-NLL temperature scaling ($T_{\text{cal}} = 0.95$ for FP32/FP16; $T_{\text{cal}} = 0.90$ for INT8) slightly increased 10-bin test ECE ($0.0269$ and $0.0206$) because NLL and binned ECE optimize different objectives.
+
+Comparing onboard filtering against lossless compression gave an important reality check (Fig.~\ref{fig:comp}). Bit-exact 16-bit \texttt{.jp2} compression alone already cuts the 975-tile test set from 293.53~MB down to 145.83~MB (49.68\% of raw size, $2.01\times$ reduction) with zero deleted tiles. Adding $\tau = 0.8$ filtering brings volume down to 43.18\% (42.98\% for INT8), an extra 6.5 percentage points of raw reduction while still downlinking 42.71\% (85/199) of cloudy tiles.
+
+\begin{table}[t]
+\centering
+\caption{Seed 0 Test Policy and Lossless \texttt{.jp2} Downlink Volume ($N = 975$)}
+\label{tab:policy}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Setting & BW Saved & False Del. & Cloud Leak & Filter+\texttt{.jp2} \\
+\midrule
+$\tau=0.8$ (FP32/16) & 13.13\% & 1.80\% & 42.71\% & 43.18\% \\
+$\tau=0.8$ (INT8)    & 13.64\% & 2.19\% & 41.71\% & 42.98\% \\
+$\tau=0.5$ (FP32/16) & 18.97\% & 4.25\% & 23.62\% & 40.24\% \\
+$\tau=0.5$ (INT8)    & 19.90\% & 4.64\% & 20.60\% & 39.84\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{day25_policy_tradeoff.png}
+\caption{Test bandwidth saved vs.\ false-deletion rate across confidence thresholds $\tau$ with 95\% ROI-cluster bootstrap bars. FP32 and FP16 coincide; INT8 stays within overlapping confidence intervals.}
+\label{fig:policy}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{day27_compression_bars.png}
+\caption{Four-scenario downlink volume on the 975 test tiles ($224 \times 224$ RGB \texttt{int16}). Lossless \texttt{.jp2} alone reaches 49.68\%; adding $\tau = 0.8$ filtering saves an extra 6.5 percentage points.}
+\label{fig:comp}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{day31_ber_and_flips.png}
+\caption{Accuracy and false deletion ($\tau = 0.8$) across equal per-bit BER and equal total flip counts (30 trials/point). FP32's drop to 0\% false deletion at high BER reflects \texttt{NaN} fail-safe trips, not recovery.}
+\label{fig:ber}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{day32_bit_position.png}
+\caption{Per-bit and field-group fault sensitivity ($K = 1, 10, 100$). FP32 failure lives exclusively in exponent MSB \texttt{b30}, while all 8 INT8 bits remain flat.}
+\label{fig:bits}
+\end{figure*}
+
+\subsection{RQ3: Bit-Flip Resilience and Silent False Deletion}
+Across 1,500 Monte Carlo bit-flip trials (Fig.~\ref{fig:ber} and Fig.~\ref{fig:bits}), the gap between FP32 and \texttt{sim\_int8} was sharp under both equal per-bit BER and equal total flip counts.
+
+At equal BER, FP32 started collapsing at $10^{-8}$ (mean 4.2 flips: 5/30 collapses $<85\%$), collapsed on 13/30 trials at $10^{-7}$ (median 87.54\%, IQR 12.21\%), and collapsed on 30/30 trials by $10^{-6}$ (median 60.67\%, IQR 69.56\%). Removing FP32's $4\times$ larger bit count by testing equal total flips still collapsed 7/30 FP32 trials at $K = 10$ (mean 87.96\%, median 91.79\%), 26/30 at $K = 100$, and 30/30 by $K = 1{,}000$. By contrast, \texttt{sim\_int8} recorded \textbf{0 collapses, 0 non-finite trials, and at most 2.32\% false deletion} across every equal-BER and equal flip setting, holding 91.43\% mean accuracy (median 91.85\%) even at $K = 10{,}000$ simultaneous flips.
+
+The bit-position sweep (Fig.~\ref{fig:bits}) localized 100\% of FP32's fragility to a single bit: exponent MSB \texttt{b30}. Flipping \textbf{one single \texttt{b30} bit} ($K=1$) collapsed 23/30 trials (mean 71.42\%, median 79.59\%) and caused 8/30 catastrophic false deletions ($>10\%$) peaking at \textbf{92.27\%} with 0\% \texttt{NaN} outputs. Every tested FP32 mantissa bit (\texttt{b0, b11, b22}), lower exponent bit (\texttt{b23--b29}), sign bit (\texttt{b31}), and all 8 INT8 bits (\texttt{b0--b7}) produced 0/30 collapses at $K = 10$.
+
+Crucially, FP32's false deletion curve drops back to 0\% at high fault rates ($\text{BER} \ge 10^{-5}$ or $K = 10{,}000$) only because 30/30 trials overflow into \texttt{NaN} and trip the fail safe keep rule. The far worse hazard sits in the moderate fault zone ($\text{BER} = 10^{-7}$--$10^{-6}$ or a single \texttt{b30} flip), where corrupted FP32 logits stay \emph{finite}, slipping past a \texttt{NaN} check and silently delete up to 98.32\% of keep-worthy tiles at $10^{-7}$ (0\% \texttt{NaN}) and 98.71\% at $10^{-6}$ (99.3\% finite tiles).
+
+\subsection{Failure Analysis}
+Checking the worst test errors (Fig.~\ref{fig:fail}) explains the physical limits of this setup. The \#1 and \#3 worst false deletions (60\% cloud / 40\% shadow with 0\% clear ground, and 63\% cloud / 35\% shadow with 2\% clear ground) were completely overcast scenes that only counted as keep-worthy because cloud shadows were grouped with ground in my label rule. Meanwhile, all six worst cloud leaks (71\%--95\% cloudy, predicted $p < 0.02$) were dark, uniform thin cirrus or haze over water and land, confirming the physical blind spot of 3-band RGB cameras without Sentinel-2's 1375~nm cirrus band (B10) or short-wave infrared channels.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{day33_failure_gallery.png}
+\caption{Top 6 worst false deletions (top row) and cloud leaks (bottom row) on Seed 0 test tiles. Leaks are uniformly thin cirrus invisible in RGB alone.}
+\label{fig:fail}
+\end{figure*}
+
+\section{Discussion and Limitations}
+Putting all of the experiments together leaves two main takeaways. First, INT8 quantization does more than just shrink model size, and it also limits bit-flip damage. Because integer weights stay bounded in $[-128, 127]$ with no exponent bits, a single bit flip can never blow a weight up by $2^{128}$. On a satellite, that cuts the memory needing heavy radiation protection (such as ECC or TMR) from all 42.7~MB of FP32 weights down to just $\approx 19.2$~KB of per-channel FP32 scale factors (0.04\% of FP32 weight storage). Second, a simple \texttt{NaN} detector is not enough to make FP32 safe in orbit: moderate bit flips (radiation) can corrupt predictions while keeping outputs finite enough to avoid a \texttt{NaN} error, letting the filter delete clear tiles without ever triggering the fail safe.
+
+Many strict limitations bound what can be claimed from this work:
+\begin{itemize}
+    \item \textbf{Consumer Laptop Proxy:} Latency, power, and thermal numbers came from a 60~W laptop RTX 5060 and i7-13620H CPU, not a 5--15~W radiation hardened flight chip; only relative ratios apply.
+    \item \textbf{Compute-Only Swath Math:} Processing speed comparisons measure GPU forward passes on VRAM-resident tensors, excluding camera readout, resizing, memory transfers, and compression time.
+    \item \textbf{RGB and Dataset Scope:} Using $224\times 224$ 3-band RGB thumbnails omits B10/SWIR cirrus bands, and CloudSEN12+ is cloud-stratified (20.4\% cloudy in test), so raw discard rates do not match global orbital cloud cover.
+    \item \textbf{Single Architecture and Single-Seed Sweeps:} Results cover ResNet-18 only, and INT8 inference was evaluated on CPU rather than on GPU (e.g., TensorRT). Classification metrics span all three random seeds, while the policy, compression, hardware, and bit-flip sweeps were run on the Seed~0 model alone.
+    \item \textbf{Software Fault Model:} Bit flips targeted \texttt{Conv2d}/\texttt{Linear} weights only (excluding BatchNorm, activations, multi-bit upsets, and FP16 flips), used GPU weight-only simulated INT8 rather than CPU W8A8 INT8, and assumed the 19.2~KB of INT8 scale factors are protected by ECC/TMR.
+\end{itemize}
+
+\section{Conclusion}
+I evaluated ResNet-18 onboard cloud filtering across FP32, FP16, and INT8 on Sentinel-2 L1C imagery under downlink, hardware, and bit-flip constraints:
+\begin{enumerate}
+    \item \textbf{Efficiency (RQ1):} Both FP16 and INT8 matched FP32 accuracy (92.41\% for FP32/FP16 vs.\ 92.14\% for INT8, all McNemar $p > 0.05$) while shrinking model size by $2\times$--$4\times$. Quantization also cut batched GPU energy by up to $11.7\times$ and CPU latency by $2.40\times$--$3.05\times$, with thermally throttled FP16 at $87^\circ\text{C}$ still outrunning Sentinel-2's 387~patches/s imaging rate.
+    \item \textbf{Bandwidth vs.\ Safety (RQ2):} Lossless JPEG~2000 compression alone already reduced the test data volume to 49.68\%, so RGB filtering at $\tau = 0.8$ added 6.5 percentage points of extra savings. On the test split, false deletions rose slightly above the 1\% validation target to 1.80\%, with 0\% false deletions on mostly clear tiles ($< 30\%$ cloud cover).
+    \item \textbf{Radiation Safety (RQ3):} A \texttt{NaN} fail-safe cannot stop moderate FP32 faults: a single top exponent-bit flip silently deleted up to 92.27\% of keep-worthy tiles without producing a \texttt{NaN} error. In contrast, bounded INT8 had zero collapses across all 660 INT8 fault trials and reduced the critical weight memory needing ECC/TMR protection to 19.2~KB.
+\end{enumerate}
+
+Future work should include Sentinel-2's B10 and SWIR bands to detect thin cirrus clouds, benchmark native INT8 on low-power edge hardware (such as a Jetson or flight-class processor), and test activation and multi-bit upsets.
+
+\FloatBarrier
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

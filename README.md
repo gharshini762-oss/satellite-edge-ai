@@ -1,18 +1,20 @@
 # Onboard Cloud Filtering with Quantized Neural Networks
 
+**Full Technical Report (7-page IEEE format):** [Read the PDF](paper/Onboard_cloud_filtering_Sentinel2.pdf)
+
 ## Goal
 Compare FP32, FP16, and INT8 cloud-vs-clear classifiers on Sentinel-2
 patches under satellite downlink limits.
 Measurements: accuracy, model size, latency, and memory; the trade-off between bandwidth saved and wrongly deleted clear tiles under a high-confidence deletion threshold; and software bit-flip fault injection.
 A laptop GPU stands in for onboard hardware, so results are relative comparisons, not in-orbit performance.
 
-## Status (last updated 2026-11-26)
+## Status (last updated 2026-12-06)
 - Phase 1 (environment and tools): complete.
 - Phase 2 (data): complete.
 - Phase 3 (FP32 baseline): complete.
 - Phase 4 (FP16/INT8 quantization): complete.
 - Phase 5 (benchmarks and bit-flip tests): complete.
-- Phase 6 (IEEE paper draft): in progress.
+- Phase 6 (IEEE paper draft): complete.
 
 ## Environment
 - Device: Acer Nitro ANV15-52
